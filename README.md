@@ -6,6 +6,8 @@ A Python-based project for crawling and extracting data from SteamSpy and the St
 
 You can find the dataset gathered with this code on [Kaggle](https://www.kaggle.com/datasets/fmpugliese/steam-all-games-data).
 
+main.py is the entry point for the pipeline. It will guide you through the process of crawling and extracting data from SteamSpy and the Steam platform.
+
 "get_steam_spy_data.py" will make requests using the "request:all" parameter to the SteamSpy API, you can find the API documentation [here](https://steamspy.com/api.php).
 
 "crawl.py" relies on data previously captured by "get_steam_spy_data.py", it will make requests to the Steam API using the Steam appids collected from SteamSpy.
@@ -29,5 +31,5 @@ To run this project using [`uv`](https://github.com/astral-sh/uv), follow these 
 3. **Run the desired script with uv**
 
     ```bash
-    uv run crawl.py
+    uv run main.py
     ```

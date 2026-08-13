@@ -4,150 +4,164 @@
 
 import requests
 import time
+import threading
 import numpy as np
 import os
 import csv
 import datetime as dt
 import statistics
 import pandas as pd
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
-def request(url, params=None):
-    try:
-        response = requests.get(url, params=params)
-        response.raise_for_status()
-    except requests.exceptions.RequestException as e:
-        print(f"Error during the request: {e}")
-        time.sleep(10)
-        # Should we find an error, we wait ten seconds and try again.
-        return request(url, params)
+# Lock used by all threads to prevent interleaved console output
+_print_lock = threading.Lock()
+
+
+def _log(msg: str, end: str = "\n"):
+    """Thread-safe print."""
+    with _print_lock:
+        print(msg, end=end, flush=True)
+
+
+def request(url, params=None, retries=5, timeout=15):
+    """Make a GET request with bounded retries and a connection timeout.
     
-    if response.status_code == 200:
-        return response.json()
-    elif response == None:
-        # This probably indicates that we exceeded the limit rate on the requests, 
-        # We just wait 10 seconds and try again.
-        print("No answer, Trying again in 10 seconds...")
-        time.sleep(10)
-        return request(url, params)
-    else:
-        # Should anything else happens, we print the error.
-        print(f"Error in the API response: {response.status_code} - Parameters: {params}")
-        return None
+    Raises RuntimeError if all attempts fail.
+    """
+    for attempt in range(retries):
+        try:
+            response = requests.get(url, params=params, timeout=timeout)
+            response.raise_for_status()
+            return response.json()
+        except requests.exceptions.RequestException as e:
+            print(f"Attempt {attempt + 1}/{retries} failed: {e}")
+            if attempt < retries - 1:
+                time.sleep(10)
+    raise RuntimeError(f"All {retries} attempts failed for URL: {url} | params: {params}")
     
 #-------------------------------------------------------------
 
-def get_app_data(start, stop, parser, pause):
+def get_app_data(start, stop, parser, pause, max_workers=5):
     """
-    Return list of app data generated from parser.
-    
-    parser : function to handle request
+    Return list of app data generated from parser, fetched concurrently.
+
+    parser     : function to handle request
+    max_workers: number of concurrent threads (default 5)
     """
-    app_data = []
-    
     try:
         app_list = pd.read_csv('data/steam_spy/id_name.csv')
     except FileNotFoundError:
-        print("File 'id_name.csv' not found. You should run 'get_steam_spy_data.py' first.")
-        return 
+        _log("[✗] File 'id_name.csv' not found. Run 'get_steam_spy_data.py' first.")
+        return []
     except pd.errors.EmptyDataError:
-        print("File 'id_name.csv' is empty. Check file contents.")
-        return
+        _log("[✗] File 'id_name.csv' is empty. Check file contents.")
+        return []
 
-    # iterate through each row of app_list, confined by start and stop
-    for index, row in app_list[start:stop].iterrows():
-        print('Current index: {}'.format(index), end='\r')
-        
-        appid = row['appid']
-        name = row['name']
+    slice_ = app_list[start:stop]
+    total = len(slice_)
+    app_data = []
+    completed_count = 0
 
-        # retrive app data for a row, handled by supplied parser, and append to list
-        data = parser(appid, name)
-        app_data.append(data)
+    def fetch_row(index, row):
+        data = parser(row['appid'], row['name'])
+        time.sleep(pause)  # per-thread pause to avoid hammering the API
+        return data
 
-        time.sleep(pause) # prevent overloading api with requests
-    
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures = {
+            executor.submit(fetch_row, index, row): index
+            for index, row in slice_.iterrows()
+        }
+        for future in as_completed(futures):
+            idx = futures[future]
+            try:
+                app_data.append(future.result())
+                completed_count += 1
+                _log(f"  Fetching apps... [{completed_count}/{total}]", end="\r")
+            except Exception as e:
+                _log(f"\n  [✗] Error fetching index {idx}: {e}")
+
+    _log("")  # newline after the \r progress line
     return app_data
+
 
 
 def process_batches(parser, app_list, download_path, data_filename, index_filename,
                     columns, begin=0, end=-1, batchsize=100, pause=1):
     """Process app data in batches, writing directly to file.
-    
-    parser : custom function to format request
-    app_list : dataframe of appid and name
+
+    parser        : custom function to format request
+    app_list      : dataframe of appid and name
     download_path : path to store data
     data_filename : filename to save app data
-    index_filename : filename to store highest index written
-    columns : column names for file
-    
+    index_filename: filename to store highest index written
+    columns       : column names for file
+
     Keyword arguments:
-    
-    begin : starting index (get from index_filename, default 0)
-    end : index to finish (defaults to end of app_list)
+
+    begin     : starting index (get from index_filename, default 0)
+    end       : index to finish (defaults to end of app_list)
     batchsize : number of apps to write in each batch (default 100)
-    pause : time to wait after each api request (defualt 1)
-    
+    pause     : time to wait after each api request (default 1)
+
     returns: none
     """
-    print('Starting at index {}:\n'.format(begin))
-    
+    _log(f'Starting at index {begin}:\n')
+
     # by default, process all apps in app_list
     if end == -1:
         end = len(app_list) + 1
-    
+
     # generate array of batch begin and end points
     batches = np.arange(begin, end, batchsize)
     batches = np.append(batches, end)
-    
+
     apps_written = 0
     batch_times = []
-    
-    for i in range(len(batches) - 1):
+    total_batches = len(batches) - 1
+
+    for i in range(total_batches):
         start_time = time.time()
-        
+
         start = batches[i]
         stop = batches[i+1]
-        
+
+        _log(f'[Batch {i + 1}/{total_batches}] Fetching apps {start}–{stop - 1}...')
         app_data = get_app_data(start, stop, parser, pause)
-        
+
         rel_path = os.path.join(download_path, data_filename)
-        
-        # writing app data to file
+
+        # Writing app data to file
+        _log(f'  Writing {len(app_data)} rows to {data_filename}...')
         with open(rel_path, 'a', newline='', encoding='utf-8') as f:
             writer = csv.DictWriter(f, fieldnames=columns, extrasaction='ignore')
-            
-            for j in range(3,0,-1):
-                print("\rAbout to write data, don't stop script! ({})".format(j), end='')
-                time.sleep(0.5)
-            
             writer.writerows(app_data)
-            print('\rExported lines {}-{} to {}.'.format(start, stop-1, data_filename), end=' ')
-            
+
         apps_written += len(app_data)
-        
+
         idx_path = os.path.join(download_path, index_filename)
-        
-        # writing last index to file
+
+        # Writing last index to file
         with open(idx_path, 'w') as f:
-            index = stop
-            print(index, file=f)
-            
-        # logging time taken
+            print(stop, file=f)
+
+        # Logging time taken
         end_time = time.time()
         time_taken = end_time - start_time
-        
+
         batch_times.append(time_taken)
         mean_time = statistics.mean(batch_times)
-        
-        est_remaining = (len(batches) - i - 2) * mean_time
-        
+
+        est_remaining = (total_batches - i - 1) * mean_time
+
+        time_td      = dt.timedelta(seconds=round(time_taken))
+        mean_td      = dt.timedelta(seconds=round(mean_time))
         remaining_td = dt.timedelta(seconds=round(est_remaining))
-        time_td = dt.timedelta(seconds=round(time_taken))
-        mean_td = dt.timedelta(seconds=round(mean_time))
-        
-        print('Batch {} time: {} (avg: {}, remaining: {})'.format(i, time_td, mean_td, remaining_td))
-            
-    print('\nProcessing batches complete. {} apps written'.format(apps_written))
+
+        _log(f'  [✓] Done — time: {time_td} | avg: {mean_td} | remaining: {remaining_td}\n')
+
+    _log(f'Pipeline complete. {apps_written} apps written to {data_filename}.')
+
 
 def reset_index(download_path, index_filename):
     """Reset index in file to 0."""
