@@ -11,7 +11,7 @@ def parse_steam_request(appid, name):
     
     Returns : json formatted data (dict-like)
     """
-    url = "http://store.steampowered.com/api/appdetails/"
+    url = "https://store.steampowered.com/api/appdetails/"
     parameters = {"appids": appid}
     
     json_data = request_api.request(url, params=parameters)
